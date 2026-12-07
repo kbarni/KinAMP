@@ -44,6 +44,7 @@
 -- radio is going away regardless.
 
 local UIManager = require("ui/uimanager")
+local Device = require("device")
 local Backend = require("kinamp_backend")
 
 local BTFD = "com.lab126.btfd"
@@ -548,6 +549,273 @@ function BT.setLastDevice(mac, name)
     if not G_reader_settings or not mac then return end
     G_reader_settings:saveSetting("kinamp_bt_last_mac", mac)
     G_reader_settings:saveSetting("kinamp_bt_last_name", name)
+end
+
+-- ============================================================================
+-- Kobo D-Bus backend (com.kobo.mtk.bluedroid on MTK, org.bluez on older Kobos)
+-- ============================================================================
+if Device:isKobo() then
+    local kobo_dest
+    local kobo_is_mtk = false
+    local kobo_probed = false
+
+    local function run_cmd(cmd)
+        local p = io.popen(cmd .. " 2>/dev/null")
+        if not p then return nil end
+        local out = p:read("*a")
+        local ok = p:close()
+        return ok and out or nil
+    end
+
+    local function probe_kobo_dbus()
+        if kobo_probed then return kobo_dest ~= nil end
+        kobo_probed = true
+        for _, candidate in ipairs({
+            { dest = "com.kobo.mtk.bluedroid", mtk = true },
+            { dest = "org.bluez", mtk = false },
+        }) do
+            local out = run_cmd(string.format(
+                "dbus-send --system --print-reply --dest=%s /org/bluez/hci0 "
+                    .. "org.freedesktop.DBus.Properties.Get string:org.bluez.Adapter1 string:Powered",
+                candidate.dest
+            ))
+            if out and out:match("boolean%s+%a+") then
+                kobo_dest = candidate.dest
+                kobo_is_mtk = candidate.mtk
+                Backend.log("BT: using Kobo D-Bus service " .. kobo_dest)
+                return true
+            end
+        end
+        Backend.log("BT: no Kobo D-Bus Bluetooth service found")
+        return false
+    end
+
+    local function kobo_get_devices(filter_connected)
+        if not probe_kobo_dbus() then return nil end
+        local out = run_cmd(string.format(
+            "dbus-send --system --print-reply --dest=%s / org.freedesktop.DBus.ObjectManager.GetManagedObjects",
+            kobo_dest
+        ))
+        if not out then return nil end
+
+        local devices = {}
+        local cur_mac, cur_name, cur_alias, cur_paired, cur_connected
+        local in_dev = false
+
+        local function flush()
+            if in_dev and cur_mac and (cur_paired or cur_connected) then
+                if not filter_connected or cur_connected then
+                    devices[#devices + 1] = {
+                        mac = cur_mac,
+                        name = cur_name or cur_alias or cur_mac,
+                    }
+                end
+            end
+            cur_mac, cur_name, cur_alias, cur_paired, cur_connected = nil, nil, nil, false, false
+        end
+
+        for line in out:gmatch("[^\r\n]+") do
+            local path = line:match('object path "([^"]+)"')
+            if path then
+                flush()
+                in_dev = path:match("^/org/bluez/hci%d+/dev_") ~= nil
+            elseif in_dev then
+                local key = line:match('string "([^"]+)"')
+                if key == "Address" then
+                    cur_name = cur_name -- keep
+                    in_dev = "Address"
+                elseif key == "Name" then
+                    in_dev = "Name"
+                elseif key == "Alias" then
+                    in_dev = "Alias"
+                elseif key == "Paired" then
+                    in_dev = "Paired"
+                elseif key == "Connected" then
+                    in_dev = "Connected"
+                elseif in_dev == "Address" then
+                    cur_mac = line:match('string "([^"]+)"') or cur_mac
+                    in_dev = true
+                elseif in_dev == "Name" then
+                    cur_name = line:match('string "([^"]+)"') or cur_name
+                    in_dev = true
+                elseif in_dev == "Alias" then
+                    cur_alias = line:match('string "([^"]+)"') or cur_alias
+                    in_dev = true
+                elseif in_dev == "Paired" then
+                    local b = line:match("boolean (%a+)")
+                    if b then cur_paired = (b == "true") end
+                    in_dev = true
+                elseif in_dev == "Connected" then
+                    local b = line:match("boolean (%a+)")
+                    if b then cur_connected = (b == "true") end
+                    in_dev = true
+                end
+            end
+        end
+        flush()
+        return devices
+    end
+
+    function BT.close() end
+
+    function BT.available()
+        return probe_kobo_dbus()
+    end
+
+    function BT.getState()
+        if not probe_kobo_dbus() then return nil end
+        local out = run_cmd(string.format(
+            "dbus-send --system --print-reply --dest=%s /org/bluez/hci0 "
+                .. "org.freedesktop.DBus.Properties.Get string:org.bluez.Adapter1 string:Powered",
+            kobo_dest
+        ))
+        if not out then return nil end
+        if out:match("boolean%s+true") then return 1 end
+        if out:match("boolean%s+false") then return 0 end
+        return nil
+    end
+
+    function BT.isOn()
+        local state = BT.getState()
+        if state == nil then return nil end
+        return state ~= 0
+    end
+
+    function BT.getPaired() return kobo_get_devices(false) end
+    function BT.getConnected() return kobo_get_devices(true) end
+
+    function BT.getConnectedName()
+        local devs = BT.getConnected()
+        if devs and devs[1] then return devs[1].name end
+        return nil
+    end
+
+    function BT.getConnectedSet()
+        local connected = {}
+        for _, dev in ipairs(BT.getConnected() or {}) do
+            connected[dev.mac:lower()] = true
+        end
+        return connected
+    end
+
+    function BT.setRadio(on)
+        if not probe_kobo_dbus() then return false end
+        local val = on and "true" or "false"
+        if kobo_is_mtk and on then
+            os.execute("dbus-send --system --print-reply --dest=com.kobo.mtk.bluedroid / com.kobo.bluetooth.BluedroidManager1.On >/dev/null 2>&1")
+        end
+        local ok = os.execute(string.format(
+            "dbus-send --system --print-reply --dest=%s /org/bluez/hci0 "
+                .. "org.freedesktop.DBus.Properties.Set string:org.bluez.Adapter1 string:Powered variant:boolean:%s >/dev/null 2>&1",
+            kobo_dest, val
+        ))
+        if kobo_is_mtk and not on then
+            os.execute("dbus-send --system --print-reply --dest=com.kobo.mtk.bluedroid / com.kobo.bluetooth.BluedroidManager1.Off >/dev/null 2>&1")
+        end
+        return ok == 0 or ok == true
+    end
+
+    function BT.setEnabled(on, done_cb)
+        done_cb = done_cb or function() end
+        if not probe_kobo_dbus() then return done_cb(false, "unavailable") end
+        if BT.busy then return done_cb(false, "busy") end
+
+        local target = on and 1 or 0
+        if BT.getState() == target then
+            return done_cb(true)
+        end
+
+        BT.busy = true
+        if not BT.setRadio(on) then
+            BT.busy = false
+            return done_cb(false, "write failed")
+        end
+
+        local deadline = os.time() + STATE_TIMEOUT
+        local function poll()
+            if BT.getState() == target then
+                BT.busy = false
+                if on then
+                    local last = BT.getLastDevice()
+                    if last and last.mac and not BT.getConnectedName() then
+                        BT.connect(last.mac)
+                    end
+                end
+                done_cb(true)
+            elseif os.time() >= deadline then
+                BT.busy = false
+                done_cb(false, "timeout")
+            else
+                UIManager:scheduleIn(STATE_POLL, poll)
+            end
+        end
+        UIManager:scheduleIn(STATE_POLL, poll)
+    end
+
+    function BT.armKeepalive(done_cb)
+        done_cb = done_cb or function() end
+        if not probe_kobo_dbus() then done_cb(false, "unavailable") return true end
+        if BT.isOn() then
+            done_cb(true)
+            return true
+        end
+        BT.setEnabled(true, done_cb)
+        return false
+    end
+
+    local function mac_to_path(mac)
+        return "/org/bluez/hci0/dev_" .. mac:upper():gsub(":", "_")
+    end
+
+    function BT.connect(mac, done_cb)
+        if not mac or not probe_kobo_dbus() then
+            if done_cb then done_cb(false, mac and "unavailable" or "no address") end
+            return
+        end
+        os.execute(string.format(
+            "dbus-send --system --print-reply --dest=%s %s org.bluez.Device1.Connect >/dev/null 2>&1 &",
+            kobo_dest, mac_to_path(mac)
+        ))
+        if not done_cb then return end
+
+        local wanted = mac:lower()
+        local deadline = os.time() + CONNECT_TIMEOUT
+        local function poll()
+            if BT.getConnectedSet()[wanted] then
+                done_cb(true, BT.getConnectedName())
+            elseif os.time() >= deadline then
+                done_cb(false, "timeout")
+            else
+                UIManager:scheduleIn(CONNECT_POLL, poll)
+            end
+        end
+        UIManager:scheduleIn(CONNECT_POLL, poll)
+    end
+
+    function BT.disconnect(mac, done_cb)
+        if not mac or not probe_kobo_dbus() then
+            if done_cb then done_cb(false, mac and "unavailable" or "no address") end
+            return
+        end
+        os.execute(string.format(
+            "dbus-send --system --print-reply --dest=%s %s org.bluez.Device1.Disconnect >/dev/null 2>&1 &",
+            kobo_dest, mac_to_path(mac)
+        ))
+        if not done_cb then return end
+
+        local wanted = mac:lower()
+        local deadline = os.time() + STATE_TIMEOUT
+        local function poll()
+            if not BT.getConnectedSet()[wanted] then
+                done_cb(true)
+            elseif os.time() >= deadline then
+                done_cb(false, "timeout")
+            else
+                UIManager:scheduleIn(STATE_POLL, poll)
+            end
+        end
+        UIManager:scheduleIn(STATE_POLL, poll)
+    end
 end
 
 return BT
