@@ -174,6 +174,12 @@ else()
     message(STATUS "KinAMP: liblipc not found, KinAMP-minimal built without the Bluetooth keepalive")
 endif()
 
+if(KINAMP_KOBO)
+    # Kobo firmware ships an older libstdc++ (e.g. 6.0.12 on Libra Colour);
+    # static libstdc++/libgcc avoids GLIBCXX_* version mismatches at runtime.
+    target_link_options(KinAMP-minimal PRIVATE -static-libstdc++ -static-libgcc)
+endif()
+
 kinamp_check_abi(KinAMP-minimal)
 
 add_executable(radio_cli radio_cli.cpp station_db.cpp)
